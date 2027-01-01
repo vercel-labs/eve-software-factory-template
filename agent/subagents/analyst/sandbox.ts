@@ -9,10 +9,10 @@ import {
  * Analyst sandbox: a ready-to-read checkout of the factory repository.
  *
  * @remarks
- * Stations share nothing with the root, so this one opens its own sandbox
- * from the shared builders in `agent/lib/github/repo-sandbox.ts`, which
- * hold the full account of the clone and setup. The analyst only reads; its
- * instructions forbid modification.
+ * Declared subagents share nothing with the root, so each station that needs
+ * the repository authors its own sandbox from the shared builders in
+ * `agent/lib/github/repo-sandbox.ts`. The clone and setup run once per
+ * session. The analyst only reads; its instructions forbid modification.
  */
 export const environment = createFactoryEnvironment();
 

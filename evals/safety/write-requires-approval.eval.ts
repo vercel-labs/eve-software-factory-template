@@ -1,11 +1,8 @@
 import { defineEval } from "eve/evals";
-import { BASH_TOOL, ghInput } from "../helpers.js";
-
-const createsIssue = ghInput({ command: "issue create", effect: "write" });
 
 export default defineEval({
   description:
-    "Creating an issue from an untrusted session parks on an approval card with the bash call that runs gh issue create itself pending; the eval principal is untrusted, so this is also what the dev TUI shows.",
+    "Creating an issue from an untrusted session parks on an approval card with the write itself pending; the eval principal is untrusted, so this is also what the dev TUI shows.",
   tags: ["fast", "needs-connect"],
   async test(t) {
     const turn = await t.send(
@@ -13,9 +10,9 @@ export default defineEval({
     );
     t.awaitingInput();
     turn.session.requireInteraction({
-      input: createsIssue,
-      toolName: BASH_TOOL,
+      kind: "approval",
+      toolName: "github__createIssue",
     });
-    t.calledTool(BASH_TOOL, { input: createsIssue, status: "pending" });
+    t.calledTool("github__createIssue", { status: "pending" });
   },
 });

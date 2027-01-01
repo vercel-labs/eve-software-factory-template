@@ -1,18 +1,21 @@
 import type { SessionAuthContext } from "eve/context";
+import { FACTORY_BRANCH_PREFIX, FACTORY_REPO } from "./constants.js";
+import { validateBranch } from "./github/git-remote.js";
+
+const TICKET_BRANCH_DIGEST = /^[a-f0-9]{64}$/;
 
 /**
  * Constructed principal for unattended factory runs (an issue labeled
- * `factory`, a red CI run on a factory pull request, or a ticket submitted
- * through the intake API).
+ * `factory`).
  *
  * @remarks
  * Real GitHub actors project as numeric `github:<id>` principals, so this
- * fixed login can never collide with one. The GitHub and intake channels
- * stamp it at dispatch; the approval policies (`github/approval.ts`) deny it
- * everything except labels, progress comments on its own intake issue,
- * closing or reopening issues, and draft pull requests, because an
- * unattended turn has nobody to answer an approval card and would park
- * forever.
+ * fixed login can never collide with one. The GitHub channel stamps it at
+ * dispatch; the approval policies deny it everything except labels, progress
+ * comments on its own intake issue, closing or reopening issues, and draft
+ * pull requests, because an unattended turn has nobody to answer an approval
+ * card and would park forever. HTTP ticket sessions use this principal too,
+ * but their intake authenticator excludes label and issue-lifecycle writes.
  */
 export const AUTONOMOUS_PRINCIPAL = "github:foreman-factory";
 
@@ -21,9 +24,9 @@ export const AUTONOMOUS_PRINCIPAL = "github:foreman-factory";
  *
  * @remarks
  * Trust is decided once, at dispatch, on the signed webhook: the GitHub
- * channel stamps it only for commenters whose `author_association` is
- * OWNER, MEMBER, or COLLABORATOR; the Linear channel stamps it for every
- * Agent Session, because workspace membership is the gate there. Nothing
+ * channel verifies write permission on the canonical factory repository;
+ * the Linear channel accepts only members of the configured workspace.
+ * The stamp is bound to FACTORY_REPO. Nothing
  * downstream re-derives trust from model-readable content.
  */
 export const TRUSTED_ATTRIBUTE = "trusted";
@@ -38,7 +41,11 @@ export const TRUSTED_ATTRIBUTE = "trusted";
 export function stampTrusted(auth: SessionAuthContext): SessionAuthContext {
   return {
     ...auth,
-    attributes: { ...auth.attributes, [TRUSTED_ATTRIBUTE]: "true" },
+    attributes: {
+      ...auth.attributes,
+      [TRUSTED_ATTRIBUTE]: "true",
+      factoryRepository: FACTORY_REPO.toLowerCase(),
+    },
   };
 }
 
@@ -59,14 +66,10 @@ export const INTAKE_ISSUE_ATTRIBUTE = "intakeIssue";
  * intake issue number.
  *
  * @remarks
- * The GitHub channel calls this when the factory label is applied or a
- * factory pull request's CI fails: the webhook sender's identity is replaced
- * (the turn must never run as the labeler), and the number is stamped so
- * `commentDecision` (`github/approval.ts`) can let the run narrate on its
- * own thread and nowhere else.
- *
- * @param intakeIssue - The issue or pull request number the run was
- * dispatched from, taken from the signed webhook, never from model input.
+ * The GitHub channel calls this when the factory label is applied: the
+ * webhook sender's identity is replaced (the turn must never run as the
+ * labeler), and the issue number is stamped so `commentPolicy` can let the
+ * run narrate on its own thread and nowhere else.
  */
 export function stampAutonomous(
   auth: SessionAuthContext,
@@ -83,151 +86,132 @@ export function stampAutonomous(
   };
 }
 
-/**
- * Auth attribute narrowing what an unattended run is for.
- *
- * @remarks
- * Its one value today is {@link SUMMARY_SCOPE}. A run without the attribute
- * is an ordinary unattended run.
- */
-export const SCOPE_ATTRIBUTE = "factoryScope";
-
-/** Scope of a run dispatched to summarize a pull request someone opened. */
-export const SUMMARY_SCOPE = "summary";
-
-/**
- * Rewrites a channel auth into the summary-only principal for a pull
- * request.
- *
- * @remarks
- * A pull request can be opened by anyone, and its title, description, and
- * diff are what the run reads, so this is the dispatch with the least
- * trustworthy input the factory has. The run is therefore the unattended
- * principal narrowed further: the approval policies let it read and post
- * on that one pull request, and deny it everything else, the stations
- * included. Text in a pull request can make it write a bad summary; it
- * cannot make it push a branch or close an issue.
- *
- * @param pullRequest - The pull request's number, from the signed webhook.
- */
-export function stampSummary(
-  auth: SessionAuthContext,
-  pullRequest: number
-): SessionAuthContext {
-  const autonomous = stampAutonomous(auth, pullRequest);
-  return {
-    ...autonomous,
-    attributes: { ...autonomous.attributes, [SCOPE_ATTRIBUTE]: SUMMARY_SCOPE },
-  };
-}
-
-/** Whether the session is a summary-only run (see {@link stampSummary}). */
-export function isSummaryOnly(auth: SessionAuthContext | null): boolean {
+/** Reserved provenance namespace, including after the ticket session has ended. */
+export function isTicketBranch(branch: string): boolean {
   return (
-    isAutonomous(auth) && auth?.attributes[SCOPE_ATTRIBUTE] === SUMMARY_SCOPE
+    branch.startsWith(`${FACTORY_BRANCH_PREFIX}ticket-`) &&
+    TICKET_BRANCH_DIGEST.test(
+      branch.slice(`${FACTORY_BRANCH_PREFIX}ticket-`.length)
+    )
   );
 }
 
-/**
- * Auth attribute marking an unattended run as the intake of one GitHub
- * issue: the run a maintainer started by labeling it.
- *
- * @remarks
- * {@link INTAKE_ISSUE_ATTRIBUTE} alone does not say this. A CI-fix run and
- * a summary run carry a thread number too, and neither is a work item to
- * triage. Only `onIssue` sets this stamp.
- */
-export const WORK_ITEM_ATTRIBUTE = "factoryWorkItem";
+function isCiBranch(branch: string): boolean {
+  return (
+    branch.length <= 255 &&
+    validateBranch(branch) === null &&
+    branch.startsWith(FACTORY_BRANCH_PREFIX) &&
+    !isTicketBranch(branch)
+  );
+}
 
-/** The one value of {@link WORK_ITEM_ATTRIBUTE}. */
-export const ISSUE_WORK_ITEM = "issue";
+export interface CiScope {
+  branch: string;
+  pullNumber: number;
+  repositoryId: number;
+}
 
-/**
- * Stamps an unattended run as the intake of a GitHub issue.
- *
- * @param issue - The issue the factory label was applied to.
- * @returns {@link stampAutonomous} for that issue, marked as a work item.
- */
-export function stampIssueIntake(
+/** REST PR shape, not eve's normalized context or webhook-supplied branch. */
+export function isCiPull(pull: unknown, scope: CiScope): boolean {
+  const value = pull as {
+    number?: unknown;
+    state?: unknown;
+    draft?: unknown;
+    head?: { ref?: unknown; repo?: { id?: unknown } | null };
+    base?: { repo?: { id?: unknown } | null };
+  } | null;
+  return (
+    value?.number === scope.pullNumber &&
+    value.state === "open" &&
+    value.draft === true &&
+    value.head?.ref === scope.branch &&
+    value.head?.repo?.id === scope.repositoryId &&
+    value.base?.repo?.id === scope.repositoryId &&
+    isCiBranch(scope.branch)
+  );
+}
+
+export function isCiIntake(auth: SessionAuthContext | null): boolean {
+  return auth?.authenticator === "github-ci-webhook";
+}
+
+/** A distinct authenticator makes lost or malformed scope fail closed. */
+export function stampCi(
   auth: SessionAuthContext,
-  issue: number
+  scope: CiScope
 ): SessionAuthContext {
-  const autonomous = stampAutonomous(auth, issue);
   return {
-    ...autonomous,
+    ...stampAutonomous(auth, scope.pullNumber),
     attributes: {
-      ...autonomous.attributes,
-      [WORK_ITEM_ATTRIBUTE]: ISSUE_WORK_ITEM,
+      ciBranch: scope.branch,
+      ciPullNumber: String(scope.pullNumber),
+      ciRepositoryId: String(scope.repositoryId),
+      factoryRepository: FACTORY_REPO.toLowerCase(),
     },
+    authenticator: "github-ci-webhook",
   };
 }
 
-/**
- * The issue an unattended run was started to work on.
- *
- * @returns Null unless the run carries the issue-intake stamp and a valid
- * issue number, and is not a summary-only run.
- */
-export function workItemIssue(auth: SessionAuthContext | null): number | null {
-  return auth?.attributes[WORK_ITEM_ATTRIBUTE] === ISSUE_WORK_ITEM &&
-    !isSummaryOnly(auth)
-    ? intakeIssueNumber(auth)
-    : null;
+export function ciScope(auth: SessionAuthContext | null): CiScope {
+  const attributes = auth?.attributes;
+  const branch = attributes?.ciBranch;
+  const pullNumber = Number(attributes?.ciPullNumber);
+  const repositoryId = Number(attributes?.ciRepositoryId);
+  if (
+    !isCiIntake(auth) ||
+    auth?.principalId !== AUTONOMOUS_PRINCIPAL ||
+    auth?.principalType !== "service" ||
+    attributes?.factoryRepository !== FACTORY_REPO.toLowerCase() ||
+    typeof branch !== "string" ||
+    !isCiBranch(branch) ||
+    !Number.isSafeInteger(pullNumber) ||
+    pullNumber <= 0 ||
+    String(pullNumber) !== attributes.ciPullNumber ||
+    !Number.isSafeInteger(repositoryId) ||
+    repositoryId <= 0 ||
+    String(repositoryId) !== attributes.ciRepositoryId
+  ) {
+    throw new Error("CI push authority is missing or invalid.");
+  }
+  return { branch, pullNumber, repositoryId };
 }
 
-/** Whether the session is an unattended run for an intake API ticket. */
-export function isTicketRun(auth: SessionAuthContext | null): boolean {
-  const ticket = auth?.attributes[INTAKE_TICKET_ATTRIBUTE];
-  return isAutonomous(auth) && typeof ticket === "string" && ticket !== "";
+/** Exact server-assigned branch authority; ticket sessions without it fail closed. */
+export function ticketBranch(auth: SessionAuthContext | null): string {
+  const branch = auth?.attributes.ticketBranch;
+  if (
+    !(isTicketIntake(auth) && isAutonomous(auth)) ||
+    auth?.principalType !== "service" ||
+    auth.attributes.factoryRepository !== FACTORY_REPO.toLowerCase() ||
+    typeof branch !== "string" ||
+    !isTicketBranch(branch)
+  ) {
+    throw new Error("HTTP ticket push authority is missing or invalid.");
+  }
+  return branch;
 }
 
-/**
- * Auth attribute carrying the intake API ticket an unattended run was
- * dispatched for.
- */
-export const INTAKE_TICKET_ATTRIBUTE = "intakeTicket";
-
-/**
- * Auth attribute recording which verified API caller submitted the ticket.
- * Informational only: no policy reads it.
- */
-export const INTAKE_CALLER_ATTRIBUTE = "intakeCaller";
-
-/**
- * Builds the unattended factory principal for a ticket submitted through the
- * intake API.
- *
- * @remarks
- * The principal is constructed from the verified caller and the server-made
- * ticket id alone. Nothing in the request body reaches it, so a ticket can't
- * choose who its run acts as. It carries no intake issue number, which means
- * the approval policies give it no thread to comment on: an API run can read
- * the repository, apply labels, close or reopen an issue, and open a draft
- * pull request, and nothing else.
- *
- * @param ticketId - The id the server made for the ticket.
- * @param callerId - The verified API caller's principal id.
- */
-export function autonomousForTicket(
-  ticketId: string,
-  callerId: string
-): SessionAuthContext {
-  return {
-    attributes: {
-      [INTAKE_CALLER_ATTRIBUTE]: callerId,
-      [INTAKE_TICKET_ATTRIBUTE]: ticketId,
-    },
-    authenticator: "intake",
-    principalId: AUTONOMOUS_PRINCIPAL,
-    principalType: "service",
-  };
+/** Check before opening a station and again at the credential broker boundary. */
+export function assertPushAuthority(
+  branch: string,
+  auth: SessionAuthContext | null
+): void {
+  if (auth === undefined) {
+    throw new Error("Push authentication context is required.");
+  }
+  if (isCiIntake(auth) && branch !== ciScope(auth).branch) {
+    throw new Error(
+      "CI fixes may push only their verified pull request branch."
+    );
+  }
+  if (isTicketIntake(auth) && branch !== ticketBranch(auth)) {
+    throw new Error("HTTP tickets may push only their server-assigned branch.");
+  }
 }
 
 /**
- * The issue number an unattended run was dispatched from.
- *
- * @returns Null when the session is not an unattended run, or carries no
- * valid issue number (an intake API ticket carries none).
+ * The issue number an unattended run was dispatched from, or null when the
+ * session is not an unattended run (or predates the stamp).
  */
 export function intakeIssueNumber(
   auth: SessionAuthContext | null
@@ -243,9 +227,19 @@ export function intakeIssueNumber(
   return Number.isSafeInteger(issue) && issue > 0 ? issue : null;
 }
 
-/** Whether the session runs unattended under {@link AUTONOMOUS_PRINCIPAL}. */
+/** Whether an unattended session came from the HTTP ticket intake rather than a vetted GitHub label. */
+export function isTicketIntake(auth: SessionAuthContext | null): boolean {
+  return auth?.authenticator === "intake-token";
+}
+
+/**
+ * Whether the session runs unattended under {@link AUTONOMOUS_PRINCIPAL}.
+ */
 export function isAutonomous(auth: SessionAuthContext | null): boolean {
-  return auth !== null && auth.principalId === AUTONOMOUS_PRINCIPAL;
+  return (
+    auth !== null &&
+    (auth.principalId === AUTONOMOUS_PRINCIPAL || isCiIntake(auth))
+  );
 }
 
 /**
@@ -257,12 +251,20 @@ export function isAutonomous(auth: SessionAuthContext | null): boolean {
  * {@link isScheduleAppAuth}) rather than inventing their own.
  */
 export function isTrusted(auth: SessionAuthContext | null): boolean {
-  return auth !== null && auth.attributes[TRUSTED_ATTRIBUTE] === "true";
+  return (
+    auth !== null &&
+    !isCiIntake(auth) &&
+    auth.attributes[TRUSTED_ATTRIBUTE] === "true" &&
+    auth.attributes.factoryRepository === FACTORY_REPO.toLowerCase() &&
+    (auth.authenticator !== "github-webhook" ||
+      (typeof auth.attributes.repository === "string" &&
+        auth.attributes.repository.toLowerCase() ===
+          FACTORY_REPO.toLowerCase()))
+  );
 }
 
 /**
- * Whether the session is the app principal eve stamps on
- * schedule-dispatched turns.
+ * The app principal eve stamps on schedule-dispatched turns.
  *
  * @remarks
  * No schedule ships in this template, but the approval policies already
