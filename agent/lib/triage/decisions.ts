@@ -1,4 +1,4 @@
-import type { DecisionModel, DecisionQuestion, decide } from "eve/ai";
+import { type DecisionQuestion, decide } from "eve/ai";
 import { MODELS } from "../models.js";
 
 /**
@@ -19,8 +19,8 @@ import { MODELS } from "../models.js";
  * label answers are booleans over labels that already exist, so the factory
  * can never invent one.
  *
- * Every function takes its `decide` implementation as a dependency, so the
- * deterministic test suite drives the real question set with a mock model.
+ * This module only makes decisions. GitHub reads and writes stay on the
+ * repository-scoped extension with its existing authorization policies.
  */
 
 export const WORK_ITEM_TYPES = [
@@ -65,9 +65,7 @@ export interface DuplicateCandidate {
   readonly title: string;
 }
 
-export interface TriageDependencies {
-  readonly decide: typeof decide;
-  readonly model?: DecisionModel;
+interface TriageDependencies {
   readonly signal?: AbortSignal;
 }
 
@@ -212,7 +210,7 @@ const duplicateKey = (index: number): string => `duplicate_${index}`;
  * text because only people with triage rights on the repository can write
  * them; issue titles, which anyone can write, do not.
  */
-export const buildTriageQuestions = (
+const buildTriageQuestions = (
   labels: readonly RepoLabel[],
   candidates: readonly DuplicateCandidate[]
 ): Record<string, DecisionQuestion> => {
@@ -242,12 +240,12 @@ export const buildTriageQuestions = (
 
 type Answers = Readonly<Record<string, unknown>>;
 
-const choiceOf = <T extends string>(
+const choiceOf = <T extends string, Fallback extends T | null>(
   answers: Answers,
   key: string,
   allowed: readonly T[],
-  fallback: T
-): { choice: T; confidence: number | null } => {
+  fallback: Fallback
+): { choice: T | Fallback; confidence: number | null } => {
   const answer = answers[key] as
     | { choice?: unknown; probabilities?: Record<string, unknown> }
     | undefined;
@@ -271,7 +269,7 @@ const probabilityOf = (answers: Answers, key: string): number => {
  * Picks the lane from the answers. Pure, so the routing rules are testable
  * on their own.
  */
-export const laneFor = (triage: {
+const laneFor = (triage: {
   readonly actionable: boolean;
   readonly duplicates: readonly number[];
   readonly needs_clarification: boolean;
@@ -302,8 +300,8 @@ export const triageWorkItem = async (
 ): Promise<Triage> => {
   const usedLabels = labels.slice(0, TRIAGE_LIMITS.labels);
   const usedCandidates = candidates.slice(0, TRIAGE_LIMITS.candidates);
-  const result = await dependencies.decide({
-    model: dependencies.model ?? MODELS.decision,
+  const result = await decide({
+    model: MODELS.decision,
     questions: buildTriageQuestions(usedLabels, usedCandidates),
     signal: dependencies.signal,
     state: {
@@ -388,10 +386,10 @@ const CI_CAUSE_CRITERIA = {
 } as const satisfies Record<CiFailureCause, string>;
 
 export interface CiDiagnosis {
-  readonly cause: CiFailureCause;
+  readonly cause: CiFailureCause | null;
   readonly confidence: number | null;
   /** True only when changing the branch's code is the right response. */
-  readonly fix_with_code: boolean;
+  readonly fix_with_code: boolean | null;
 }
 
 /**
@@ -406,8 +404,8 @@ export const diagnoseCiFailure = async (
 ): Promise<CiDiagnosis> => {
   const tail =
     log.length > CI_LOG_CHARACTERS ? log.slice(-CI_LOG_CHARACTERS) : log;
-  const result = await dependencies.decide({
-    model: dependencies.model ?? MODELS.decision,
+  const result = await decide({
+    model: MODELS.decision,
     questions: {
       cause: {
         criteria: CI_CAUSE_CRITERIA,
@@ -423,11 +421,11 @@ export const diagnoseCiFailure = async (
     result.answers as Answers,
     "cause",
     CI_FAILURE_CAUSES,
-    "code"
+    null
   );
   return {
     cause: cause.choice,
     confidence: cause.confidence,
-    fix_with_code: cause.choice === "code",
+    fix_with_code: cause.choice === null ? null : cause.choice === "code",
   };
 };

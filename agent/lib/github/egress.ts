@@ -1,4 +1,4 @@
-import type { SandboxNetworkPolicy, SandboxNetworkRule } from "eve/sandbox";
+import type { SandboxNetworkPolicy } from "eve/sandbox";
 
 /**
  * Which hosts a factory sandbox can reach.
@@ -6,21 +6,20 @@ import type { SandboxNetworkPolicy, SandboxNetworkRule } from "eve/sandbox";
  * @remarks
  * On a private repository, open egress means a run steered by the text it
  * reads (an issue body, a dependency, a file in the repo) can send the
- * source anywhere, and fetch anything to run. The credential leases keep a
- * GitHub token from leaving a sandbox; this keeps the repository's contents
- * from leaving it too.
+ * source anywhere, and fetch anything to run. This limits destinations; it
+ * does not prevent disclosure to an allowed host. Stations never receive
+ * GitHub credentials, even temporarily.
  *
  * So every factory sandbox opens with an allowlist: GitHub, and the public
  * package registries a setup command or a test run needs. A request to any
- * other host is refused at the sandbox firewall. The list is the base
- * policy: a credential lease is laid over it for one command
- * (`leasePolicy` in `lease.ts`) and the sandbox returns to it when the
- * command ends.
+ * other host is refused at the sandbox firewall. Disposable Git transfer
+ * sandboxes have a separate, GitHub-only credential policy; these settings
+ * never widen that policy.
  *
- * Two settings adjust it, both read when a sandbox opens or a lease starts:
+ * Two settings adjust it, both read when a sandbox opens:
  *
- * - {@link ALLOWED_DOMAINS_ENV} adds hosts: a private registry, an internal
- *   API the tests call, a download mirror.
+ * - {@link ALLOWED_DOMAINS_ENV} adds hosts: a private registry or download
+ *   mirror.
  * - {@link EGRESS_ENV} set to `open` removes the allowlist: every host is
  *   reachable.
  *
@@ -154,7 +153,7 @@ export const allowedHosts = (): readonly string[] => [
 ];
 
 /**
- * The policy a factory sandbox opens with, and returns to after a lease.
+ * The uncredentialed policy a factory sandbox opens with.
  *
  * @returns `"allow-all"` in open mode; otherwise the allowlist, each host
  * with no rules of its own.
@@ -163,33 +162,6 @@ export const basePolicy = (): SandboxNetworkPolicy =>
   egressMode() === "open"
     ? "allow-all"
     : { allow: Object.fromEntries(allowedHosts().map((host) => [host, []])) };
-
-/**
- * Lays one command's credential rules over the base policy.
- *
- * @remarks
- * A lease's hosts are always reachable while it is active, whether or not
- * the allowlist names them: they are GitHub's, and the command the lease is
- * for cannot run without them.
- *
- * @param rules - The rules a lease attaches, by host.
- * @returns In open mode, the rules plus `"*": []`, which keeps every other
- * host reachable. In restricted mode, the allowlist with the lease's rules
- * on its own hosts, and no `"*"`.
- */
-export const withBasePolicy = (
-  rules: Readonly<Record<string, readonly SandboxNetworkRule[]>>
-): SandboxNetworkPolicy => {
-  const base = basePolicy();
-  return {
-    allow: {
-      ...(typeof base === "object" && !Array.isArray(base.allow)
-        ? base.allow
-        : { "*": [] }),
-      ...rules,
-    },
-  };
-};
 
 /** What an agent is told when its sandbox cannot reach every host. */
 export const EGRESS_NOTE =

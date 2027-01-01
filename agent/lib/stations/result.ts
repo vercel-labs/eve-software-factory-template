@@ -1,3 +1,5 @@
+import { sanitizeCommandOutput } from "../github/bootstrap-diagnostics.js";
+
 /**
  * The settled result of a station run, as `ctx.agent(id).send(...).result()`
  * reports it.
@@ -34,7 +36,9 @@ export const stationOutput = (
   result: StationResult
 ): unknown => {
   if (result.status === "failed") {
-    throw new Error(`The ${station} station failed: ${result.error.message}`);
+    throw new Error(
+      `The ${station} station failed: ${sanitizeCommandOutput(result.error.message).slice(0, 500)}`
+    );
   }
   if (result.status === "cancelled") {
     throw new Error(
